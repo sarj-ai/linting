@@ -646,6 +646,36 @@ _CASES = (
         "import typing as t\nfrom typing import final as marker\ndef require_room(function):\n def wrapper(*, room: str):\n  return function(room=room)\n return wrapper\nt.final = require_room\n@marker\ndef start(**kwargs: object):\n return kwargs\n",
         ExpectedOutcome.MATCH,
     ),
+    EvaluationCase(
+        "replacement-callable",
+        Language.PYTHON,
+        "def test(monkeypatch):\n def fake_run(**kwargs: object):\n  return kwargs\n monkeypatch.setattr(server, 'run', fake_run)\n",
+        ExpectedOutcome.MATCH,
+    ),
+    EvaluationCase(
+        "assigned-bound-method",
+        Language.PYTHON,
+        "class Fake:\n def handle(self, **kwargs: object):\n  return kwargs\n def wire(self, bus):\n  bus.handler = self.handle\n",
+        ExpectedOutcome.MATCH,
+    ),
+    EvaluationCase(
+        "imported-base-method",
+        Language.PYTHON,
+        "from framework import llm\nclass Stub(llm.LLM):\n def chat(self, **_: object):\n  return None\n",
+        ExpectedOutcome.MATCH,
+    ),
+    EvaluationCase(
+        "same-file-base-declaration",
+        Language.PYTHON,
+        "from framework import llm\nclass Base(llm.LLM):\n def chat(self, *, room: str):\n  return room\nclass Stub(Base):\n def chat(self, **_: object):\n  return None\n",
+        ExpectedOutcome.MATCH,
+    ),
+    EvaluationCase(
+        "protocol-member",
+        Language.PYTHON,
+        "from typing import Protocol\nclass Chat(Protocol):\n def chat(self, **kwargs: object) -> None: ...\n",
+        ExpectedOutcome.MATCH,
+    ),
     EvaluationCase("malformed", Language.PYTHON, "def f(**:\n"),
 )
 
@@ -667,6 +697,9 @@ def test_labeled_contract_cases(case: EvaluationCase) -> None:
             "known-override-contract",
             "known-extensions-override",
             "runtime-keyword-hook",
+            "replacement-callable",
+            "assigned-bound-method",
+            "imported-base-method",
         }
         else Severity.ERROR
     )
