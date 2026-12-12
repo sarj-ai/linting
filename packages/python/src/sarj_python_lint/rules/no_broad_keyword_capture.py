@@ -38,6 +38,9 @@ _KNOWN_DECORATORS = _OVERLOAD_DECORATORS | {
     "typing_extensions.final",
     "typing_extensions.override",
 }
+_OPEN_BASES = frozenset(
+    {"builtins.object", "typing.Generic", "typing.Protocol", "typing_extensions.Protocol", "abc.ABC"}
+)
 
 
 @final
@@ -70,7 +73,7 @@ class NoBroadKeywordCapture(Rule):
             "Generated/vendor source and stubs are excluded. Unresolved imports, wildcard imports, conflicting imports, actual global or definition-time writes and shadowed annotation provenance are conservative. Identical imports and read-only global declarations remain eligible.",
             "Cross-file aliases, external stubs, generated signatures and runtime reflection are not resolved; transparent annotation metadata and ambiguous decorated declaration families can cause conservative false negatives.",
             "Open or used captures still require an explicit intended contract. Dynamic payload/formatting APIs can intentionally need an exact-code exception.",
-            "Runtime special methods and canonical override declarations retain WARNING because framework and inherited signatures can require an open keyword contract; ordinary declared interfaces use ERROR.",
+            "Runtime special methods, canonical override declarations, methods of classes inheriting from a base outside the file that no same-file base declares, and functions passed or assigned as values in their defining scope retain WARNING because framework, inherited and replaced signatures can require an open keyword contract; ordinary declared interfaces use ERROR.",
         ),
         examples={
             "safe-private-nested-autofix": RuleExample(
@@ -239,13 +242,101 @@ def _interface_severity(
 ) -> DiagnosticSeverity:
     if function.name.startswith("__") and function.name.endswith("__"):
         return Severity.WARNING
-    if any(
-        _known_decorator(decorator, function, context, semantics, mutated_members)
-        in {"typing.override", "typing_extensions.override"}
-        for decorator in function.decorator_list
+    if (
+        any(
+            _known_decorator(decorator, function, context, semantics, mutated_members)
+            in {"typing.override", "typing_extensions.override"}
+            for decorator in function.decorator_list
+        )
+        or _replacement_callable(function, context)
+        or _external_override(function, context, semantics)
     ):
         return Severity.WARNING
     return Severity.ERROR
+
+
+def _replacement_callable(function: ast.FunctionDef | ast.AsyncFunctionDef, context: PythonFileContext) -> bool:
+    scope = _lexical_scope(function, context)
+    return scope is not None and any(
+        _value_position(node, context.parents.get(node))
+        for node in walk(scope)
+        if _references_function(node, function.name, method=isinstance(scope, ast.ClassDef))
+    )
+
+
+def _references_function(node: ast.AST, name: str, *, method: bool) -> bool:
+    match node:
+        case ast.Attribute(value=ast.Name(id="self" | "cls"), attr=attribute, ctx=ast.Load()) if method:
+            return attribute == name
+        case ast.Name(id=identifier, ctx=ast.Load()) if not method:
+            return identifier == name
+        case _:
+            return False
+
+
+def _value_position(node: ast.AST, parent: ast.AST | None) -> bool:
+    match parent:
+        case ast.Call(func=func):
+            return node is not func
+        case ast.keyword() | ast.Assign() | ast.AnnAssign():
+            return True
+        case _:
+            return False
+
+
+def _external_override(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, context: PythonFileContext, semantics: AnnotationSemantics
+) -> bool:
+    owner = context.parents.get(function)
+    if not isinstance(owner, ast.ClassDef) or context.tree is None:
+        return False
+    local = {node.name: node for node in context.tree.body if isinstance(node, ast.ClassDef)}
+    ancestors = _local_ancestors(owner, local)
+    if any(_declares(statement, function.name) for ancestor in ancestors[1:] for statement in ancestor.body):
+        return False
+    return any(
+        _local_base(base, local) is None and not _open_base(base, semantics)
+        for ancestor in ancestors
+        for base in ancestor.bases
+    )
+
+
+def _local_ancestors(owner: ast.ClassDef, local: dict[str, ast.ClassDef]) -> list[ast.ClassDef]:
+    ancestors = [owner]
+    pending = [owner]
+    while pending:
+        for base in pending.pop().bases:
+            declared = _local_base(base, local)
+            if declared is not None and declared not in ancestors:
+                ancestors.append(declared)
+                pending.append(declared)
+    return ancestors
+
+
+def _local_base(base: ast.expr, local: dict[str, ast.ClassDef]) -> ast.ClassDef | None:
+    match base:
+        case ast.Name(id=name) | ast.Subscript(value=ast.Name(id=name)):
+            return local.get(name)
+        case _:
+            return None
+
+
+def _declares(statement: ast.stmt, name: str) -> bool:
+    match statement:
+        case ast.FunctionDef(name=declared) | ast.AsyncFunctionDef(name=declared):
+            return declared == name
+        case _:
+            return False
+
+
+def _open_base(base: ast.expr, semantics: AnnotationSemantics) -> bool:
+    match base:
+        case ast.Subscript(value=value):
+            return _open_base(value, semantics)
+        case ast.Name(id="object") if semantics.imports.builtin_is_unshadowed("object"):
+            return True
+        case _:
+            return semantics.imports.resolved_qualified_name(base) in _OPEN_BASES
 
 
 def _stable_annotation_semantics(context: PythonFileContext) -> AnnotationSemantics:
